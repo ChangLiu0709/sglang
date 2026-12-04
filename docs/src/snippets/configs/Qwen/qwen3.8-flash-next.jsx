@@ -59,8 +59,8 @@ export const config = {
   // BF16, FP8 and NVFP4 each ship two operating points, low latency adding the
   // in-checkpoint MTP head (NEXTN 3/1/4) on top of the high-throughput shape.
   // The AMD BF16 and FP8 cells ship one recipe each, which parks under `balanced`;
-  // the MI355X MXFP4 cells ship a low-latency (concurrency 1-8, monokernel) and a
-  // balanced (concurrency 12-16) point, both with MTP.
+  // the MI355X MXFP4 cells ship a low-latency (concurrency 1-2, monokernel) and a
+  // balanced (concurrency 12-24, FP8 KV) point, both with MTP.
   strategies: [
     { id: "low-latency",     label: "Low Latency"     },
     { id: "balanced",        label: "Balanced"        },
@@ -220,10 +220,10 @@ export const config = {
     gb300:  "lmsysorg/sglang:latest",
     mi350x: "lmsysorg/sglang-rocm:qwen38flashnext",
     mi355x: "lmsysorg/sglang-rocm:qwen38flashnext",
-    // The MXFP4 cells are the InferenceX-tested ROCm 10 nightly (SGLang e9c18259c7,
-    // AITER 285579b6, sgl-amd-mono b10f3b71), which carries the FlyDSL kernels and
+    // The MXFP4 cells are the InferenceX-tested ROCm 10 nightly (SGLang 00112d6981,
+    // AITER 581579ab, sgl-amd-mono 48b650ef), which carries the FlyDSL kernels and
     // the monokernel the cells use.
-    "mi355x|mxfp4": "lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261031",
+    "mi355x|mxfp4": "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261202",
   },
 
   github: {
@@ -1509,11 +1509,11 @@ export const config = {
     // given instead of the aiter backend's 0.85 scaling for long-context models;
     // `AITER_GDR_FLYDSL=1` runs the GDN recurrence on the FlyDSL kernels.
     //
-    // Low latency: concurrency 1-8 on the FlyDSL monokernel (`--enable-amd-monokernel`),
-    // which runs MTP target verify and every draft step. It needs NEXTN 3/1/4 and this
-    // checkpoint, reads the N-gram table on the GPU (no PLE offload), writes the
-    // per-draft SSM states itself (no `--enable-linear-replayssm-spec`), and takes
-    // admission equal to the concurrency.
+    // Low latency: concurrency 1-2 on the FlyDSL monokernel (`--enable-amd-monokernel`),
+    // which runs MTP target verify and every draft step for up to 8 running requests.
+    // It needs NEXTN 3/1/4 and this checkpoint, reads the N-gram table on the GPU (no
+    // PLE offload), writes the per-draft SSM states itself (no
+    // `--enable-linear-replayssm-spec`), and takes admission equal to the concurrency.
     {
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
@@ -1535,29 +1535,36 @@ export const config = {
         "--enable-amd-monokernel",
         "--mem-fraction-static 0.9",
         "--chunked-prefill-size 16384",
-        "--max-running-requests 8",
-        "--cuda-graph-max-bs-decode 8",
+        "--max-running-requests 2",
+        "--cuda-graph-max-bs-decode 2",
         "--scheduler-recv-interval 10",
         "--stream-interval 50",
         "--tokenizer-worker-num 6",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
-        "--default-chat-template-kwargs '{\"enable_thinking\": false}'",
         "--model-loader-extra-config '{\"enable_multithread_load\": true}'",
         "--watchdog-timeout 1200",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
     },
-    // Balanced: concurrency 12-16 on the default path, MTP with ReplaySSM, the N-gram
+    // Balanced: concurrency 12-24 on the default path, MTP with ReplaySSM, the N-gram
     // table offloaded to pinned host memory (`--ple-offload-embedding`, about 82 GB of
     // weights stay on the GPU; offloading this checkpoint needs the
-    // `--json-model-override-args` value, which declares the table's FP8 storage), and
-    // admission at twice the concurrency so bursts still decode in a captured graph.
+    // `--json-model-override-args` value, which declares the table's FP8 storage), FP8
+    // E4M3 target and draft KV caches on the aiter unified-attention kernel, and
+    // admission at twice the concurrency so bursts still decode in a captured graph
+    // (48 for concurrency 24; use 24 at concurrency 12). The Mamba checkpoint interval
+    // of 262144 tokens gives a prompt no interior checkpoints, and the breakable
+    // prefill CUDA graph backend captures the GDN prefill per bucket.
     {
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "balanced", nodes: "single" },
       verified: true,
-      env: ["SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1", "AITER_GDR_FLYDSL=1"],
+      env: [
+        "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
+        "AITER_GDR_FLYDSL=1",
+        "SGLANG_USE_AITER_UNIFIED_ATTN=1",
+      ],
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
@@ -1565,7 +1572,7 @@ export const config = {
         "--quantization quark",
         "--attention-backend aiter",
         "--page-size 64",
-        "--kv-cache-dtype auto",
+        "--kv-cache-dtype fp8_e4m3",
         "--mamba-ssm-dtype bfloat16",
         "--ple-offload-embedding",
         "--json-model-override-args '{\"text_config\": {\"ple_embedding_dtype\": \"float8_e4m3fn\"}}'",
@@ -1573,17 +1580,21 @@ export const config = {
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
         "--speculative-num-draft-tokens 4",
+        "--speculative-draft-kv-cache-dtype fp8_e4m3",
         "--enable-linear-replayssm-spec",
-        "--mem-fraction-static 0.9",
+        "--mem-fraction-static 0.88",
         "--chunked-prefill-size 16384",
-        "--max-running-requests 32",
-        "--cuda-graph-max-bs-decode 32",
+        "--max-running-requests 48",
+        "--cuda-graph-max-bs-decode 48",
+        "--max-mamba-cache-size 960",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--mamba-track-interval 262144",
+        "--cuda-graph-backend-prefill breakable",
         "--scheduler-recv-interval 10",
         "--stream-interval 50",
         "--tokenizer-worker-num 6",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
-        "--default-chat-template-kwargs '{\"enable_thinking\": false}'",
         "--model-loader-extra-config '{\"enable_multithread_load\": true}'",
         "--watchdog-timeout 1200",
         "--host {{HOST_IP}}",
